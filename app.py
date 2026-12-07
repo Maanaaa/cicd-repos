@@ -4,7 +4,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Découvrir Sonar", page_icon="🔍", layout="centered")
 
-st.title("🔍 Sonar, la qualité du code en continu")
+st.title("Sonar, la qualité du code en continu")
 st.write(
     "**SonarQube** (et sa version cloud **SonarCloud**) analyse automatiquement "
     "votre code source pour détecter les bugs, les failles de sécurité et la "
