@@ -9,6 +9,12 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
+COPY budget/ budget/
+COPY data/exemple_releve.csv data/
+
+# La base SQLite est écrite dans /app/data : appuser doit pouvoir y écrire
+RUN chown -R appuser:appuser /app/data
+VOLUME ["/app/data"]
 
 USER appuser
 

@@ -1,0 +1,127 @@
+name: CI/CD
+
+# Flux : on travaille sur dev -> push = tests + build d'une image "dev"
+#        PR dev -> main : les tests doivent être verts pour pouvoir merger
+#        merge sur main -> tests + build de l'image de prod + déploiement
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY: registry.theo-manya.fr
+  IMAGE_NAME: budgetly
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ------------------------------------------------------------------ 2. TEST
+  test:
+    name: Tests & analyse SonarQube
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0 # historique complet pour SonarQube
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Installer les dépendances
+        run: pip install -r requirements-dev.txt
+
+      - name: Tests unitaires
+        run: pytest --cov=budget --cov=app --cov-report=xml
+
+      - name: Analyse SonarQube
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      # Décommenter pour bloquer la suite du pipeline si la Quality Gate est rouge.
+      # - uses: SonarSource/sonarqube-quality-gate-action@cf038b0e0cdecfa9e56c198bbb7d21d751d62c3b # v1.2.0
+      #   timeout-minutes: 5
+      #   env:
+      #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      #     SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # ----------------------------------------------------------------- 3. BUILD
+  build:
+    name: Build & push de l'image Docker
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest # passer à "self-hosted" une fois le runner installé sur le VPS
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      # dev  -> budgetly:dev-<sha>  + budgetly:dev
+      # main -> budgetly:sha-<sha>  + budgetly:latest
+      - id: meta
+        run: |
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "channel=latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.channel }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ------------------------------------------------------------ 4. PRODUCTION
+  deploy:
+    name: Déploiement en production
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    steps:
+      - name: Configurer SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+
+      - name: Déployer la nouvelle image
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        # La clé n'autorise qu'un seul programme sur le VPS (/usr/local/bin/budgetly-deploy) :
+        # on lui transmet uniquement le tag de l'image à déployer.
+        run: ssh -i ~/.ssh/id_deploy "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "$TAG"
+
+      - name: Vérifier que l'app répond
+        run: |
+          for i in $(seq 1 20); do
+            curl -sf "${{ vars.PRODUCTION_URL }}/_stcore/health" && exit 0
+            sleep 3
+          done
+          echo "L'application ne répond pas après le déploiement" >&2
+          exit 1

@@ -3,3 +3,10 @@
 __pycache__
 *.pyc
 .venv
+.venv
+tests
+data/*.db
+coverage.xml
+.coverage
+.pytest_cache
+deploy
