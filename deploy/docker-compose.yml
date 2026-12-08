@@ -1,0 +1,17 @@
+# À placer sur le VPS dans /opt/budgetly/docker-compose.yml
+services:
+  budgetly:
+    image: registry.theo-manya.fr/budgetly:${IMAGE_TAG:-latest}
+    container_name: budgetly
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:10023:8501"
+    volumes:
+      - ./data:/app/data
+    environment:
+      BUDGETLY_DB: /app/data/budgetly.db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
