@@ -1,53 +1,72 @@
 import pytest
 
-from budget.models import Budget, Category
-from budget.stats import (
-    average_monthly_expenses,
-    check_budgets,
-    expenses_by_category,
-    summarize_by_month,
-    top_expenses,
+from tripdata.payment import PaymentType
+from tripdata.prepare import prepare
+from tripdata.stats import (
+    compute_kpis,
+    distance_distribution,
+    load,
+    rush_hour_share,
+    top_zones,
+    trips_by_hour,
+    trips_by_weekday,
 )
 
 
-def test_summarize_by_month(sample_transactions):
-    summaries = summarize_by_month(sample_transactions)
-    assert [s.month for s in summaries] == ["2026-09", "2026-10", "2026-11"]
-    sept = summaries[0]
-    assert sept.income == 2450.0
-    assert sept.expenses == pytest.approx(-918.69)
-    assert sept.balance == pytest.approx(1531.31)
-    assert sept.savings_rate == pytest.approx(0.625, abs=0.01)
+@pytest.fixture
+def card_df(raw_parquet, tmp_path):
+    out = tmp_path / "trips.parquet"
+    prepare(raw_parquet, out, PaymentType.CARTE)
+    df, slug = load(out)
+    assert slug == "carte"
+    return df
 
 
-def test_savings_rate_without_income(sample_transactions):
-    nov = summarize_by_month(sample_transactions)[-1]
-    assert nov.savings_rate == 0.0
+def test_enrich_columns(card_df):
+    assert {"duration_min", "hour", "weekday", "speed_mph"} <= set(card_df.columns)
+    assert card_df["duration_min"].tolist() == [15.0, 30.0, 10.0]
 
 
-def test_expenses_by_category(sample_transactions):
-    result = expenses_by_category(sample_transactions, "2026-10")
-    assert list(result) == [Category.LOGEMENT, Category.ALIMENTATION, Category.ABONNEMENTS]
-    assert result[Category.ALIMENTATION] == 240.0
+def test_kpis(card_df):
+    k = compute_kpis(card_df)
+    assert k.trips == 3
+    assert k.median_distance == 3.0
+    assert k.median_duration_min == 15.0
+    assert k.tip_rate == pytest.approx(0.2)
 
 
-def test_check_budgets_levels(sample_transactions):
-    budgets = [
-        Budget(Category.ALIMENTATION, 200),
-        Budget(Category.ABONNEMENTS, 15),
-        Budget(Category.LOISIRS, 100),
-    ]
-    alerts = {a.category: a for a in check_budgets(sample_transactions, budgets, "2026-10")}
-    assert alerts[Category.ALIMENTATION].level == "over"
-    assert alerts[Category.ABONNEMENTS].level == "warning"
-    assert alerts[Category.LOISIRS].level == "ok"
-    assert "dépassé de 40.00" in alerts[Category.ALIMENTATION].message
+def test_kpis_without_tips(card_df):
+    assert compute_kpis(card_df, tips_recorded=False).tip_rate is None
 
 
-def test_top_expenses(sample_transactions):
-    top = top_expenses(sample_transactions, n=2)
-    assert [t.amount for t in top] == [-820.0, -820.0]
+def test_kpis_empty(card_df):
+    assert compute_kpis(card_df.iloc[0:0]).trips == 0
 
 
-def test_average_monthly_expenses_empty():
-    assert average_monthly_expenses([]) == 0.0
+def test_trips_by_hour_and_weekday(card_df):
+    hours = trips_by_hour(card_df)
+    assert len(hours) == 24
+    assert hours[8] == 2 and hours[18] == 1
+    days = trips_by_weekday(card_df)
+    assert days["Lundi"] == 2 and days["Samedi"] == 1
+
+
+def test_distance_distribution(card_df):
+    dist = distance_distribution(card_df)
+    assert dist["1-2 mi"] == 1 and dist["2-5 mi"] == 1 and dist["10-20 mi"] == 1
+
+
+def test_top_zones(card_df):
+    zones = top_zones(card_df, n=1)
+    assert zones.loc[0, "zone"] == 132
+    assert zones.loc[0, "courses"] == 2
+
+
+def test_top_zones_invalid_column(card_df):
+    with pytest.raises(ValueError):
+        top_zones(card_df, "fare_amount")
+
+
+def test_rush_hour_share(card_df):
+    # lundi 8 h et lundi 18 h sont en pointe, samedi 8 h non
+    assert rush_hour_share(card_df) == pytest.approx(2 / 3)

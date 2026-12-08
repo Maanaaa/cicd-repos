@@ -1,8 +1,8 @@
 name: CI/CD
 
-# Flux : on travaille sur dev -> push = tests + build (sur le VPS) + push de l'image "dev" sur Zot
+# Flux : on travaille sur dev -> push = tests + build (sur le VPS) des images "<paiement>-dev" sur Zot
 #        PR dev -> main : les tests doivent être verts pour pouvoir merger
-#        merge sur main -> tests + build (sur le VPS) + push de l'image "latest" sur Zot
+#        merge sur main -> tests + build (sur le VPS) des images "<paiement>" sur Zot
 on:
   push:
     branches: [dev, main]
@@ -11,7 +11,7 @@ on:
 
 env:
   REGISTRY: registry.theo-manya.fr
-  IMAGE_NAME: budgetly
+  IMAGE_NAME: tripdata
 
 concurrency:
   group: ci-cd-${{ github.ref }}
@@ -37,7 +37,7 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Tests unitaires
-        run: pytest --cov=budget --cov=app --cov-report=xml
+        run: pytest --cov=tripdata --cov=app --cov-report=xml
 
       - name: Analyse SonarQube
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
@@ -53,27 +53,33 @@ jobs:
       #     SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
 
   # ----------------------------------------------------------------- 3. BUILD
-  # Build sur le VPS (runner auto-hébergé "contabo") puis push sur Zot.
+  # Une image par moyen de paiement, construite sur le VPS (runner "contabo") puis poussée sur Zot.
   # Ne tourne que sur un push (dev ou main), jamais sur une pull request.
   build:
-    name: Build & push de l'image Docker
+    name: Build ${{ matrix.payment }}
     needs: test
     if: github.event_name == 'push'
     runs-on: [self-hosted, vps]
+    strategy:
+      fail-fast: false
+      matrix:
+        payment: [carte, especes, flex, gratuit, litige]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      # dev  -> budgetly:dev-<sha>  + budgetly:dev
-      # main -> budgetly:sha-<sha>  + budgetly:latest
+      # dev  -> tripdata:<paiement>-dev  + tripdata:<paiement>-dev-<sha>
+      # main -> tripdata:<paiement>      + tripdata:<paiement>-sha-<sha>
       - name: Calculer les tags
         id: meta
+        env:
+          PAYMENT: ${{ matrix.payment }}
         run: |
           if [ "$GITHUB_REF_NAME" = "main" ]; then
-            echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-            echo "channel=latest" >> "$GITHUB_OUTPUT"
+            echo "tag=${PAYMENT}-sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "channel=${PAYMENT}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "tag=${PAYMENT}-dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "channel=${PAYMENT}-dev" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Connexion au registre
@@ -82,8 +88,18 @@ jobs:
       - name: docker build
         run: |
           docker build \
+            --build-arg PAYMENT_TYPE=${{ matrix.payment }} \
             -t "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.tag }}" \
             -t "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.channel }}" .
+
+      - name: Vérifier l'image
+        run: |
+          docker run --rm --entrypoint python "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.tag }}" -c "
+          import pyarrow.parquet as pq
+          f = pq.ParquetFile('/app/data/trips.parquet')
+          slug = f.schema_arrow.metadata[b'payment_type'].decode()
+          assert slug == '${{ matrix.payment }}', slug
+          print(slug, f.metadata.num_rows, 'courses')"
 
       - name: docker push
         run: |

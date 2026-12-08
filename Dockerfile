@@ -1,8 +1,13 @@
 # syntax=docker/dockerfile:1
 
-# =========================================================== Étage 1 : builder
-# Installe les dépendances dans un venv, puis retire ce qui ne sert pas à l'exécution.
-FROM python:3.15-slim AS builder
+# Une image par moyen de paiement :
+#   docker build --build-arg PAYMENT_TYPE=carte -t tripdata:carte .
+# Valeurs : carte, especes, flex, gratuit, litige
+
+# ============================================================ Étage 1 : deps
+# Dépendances Python dans un venv allégé. Identique pour toutes les variantes :
+# construit une fois, puis réutilisé depuis le cache.
+FROM python:3.15-slim AS deps
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -10,35 +15,52 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
-# Le cache pip reste sur la machine de build (VPS) entre deux builds, pas dans l'image
+# Le cache pip reste sur la machine de build, pas dans l'image
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
-# Allègement du venv :
-# - tests internes des paquets (pandas/tests, numpy/*/tests, pyarrow/tests...)
-# - pip, inutile une fois les dépendances installées
+# Allègement : tests internes des paquets et pip, inutiles à l'exécution
 RUN find /opt/venv -type d \( -name tests -o -name test \) -prune -exec rm -rf {} + \
     && pip uninstall -y pip
 
-# =========================================================== Étage 2 : runtime
-# Image finale : Python + le venv + le code de l'app, rien d'autre.
+# ============================================================ Étage 2 : data
+# Prépare les données de la variante : filtre sur le moyen de paiement,
+# nettoyage, colonnes réduites, parquet recompressé en ZSTD niveau 19.
+# Le fichier brut (67 Mo) reste dans cet étage et n'atteint jamais l'image finale.
+FROM deps AS data
+
+WORKDIR /build
+COPY tripdata/ tripdata/
+COPY data/yellow_tripdata_2025-07.parquet raw/
+
+ARG PAYMENT_TYPE=carte
+RUN python -m tripdata.prepare \
+        --payment-type "${PAYMENT_TYPE}" \
+        --input raw/yellow_tripdata_2025-07.parquet \
+        --output /out/trips.parquet
+
+# ============================================================ Étage 3 : runtime
+# Image finale : Python + venv + code + les données compressées de la variante.
 FROM python:3.15-slim AS runtime
 
+ARG PAYMENT_TYPE=carte
 ENV PATH="/opt/venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PAYMENT_TYPE=${PAYMENT_TYPE} \
+    TRIPS_DATA=/app/data/trips.parquet
+
+LABEL org.opencontainers.image.title="tripdata-${PAYMENT_TYPE}" \
+      org.opencontainers.image.description="Tableau de bord taxis NYC, paiement : ${PAYMENT_TYPE}"
 
 # Utilisateur sans privilèges : l'app ne tourne pas en root
 RUN useradd --create-home --uid 10001 appuser
 
-COPY --from=builder /opt/venv /opt/venv
+COPY --from=deps /opt/venv /opt/venv
 
 WORKDIR /app
 COPY app.py .
-COPY budget/ budget/
-COPY --chown=appuser:appuser data/exemple_releve.csv data/
-
-# La base SQLite est écrite dans /app/data : appuser doit pouvoir y écrire
-VOLUME ["/app/data"]
+COPY tripdata/ tripdata/
+COPY --from=data /out/trips.parquet data/trips.parquet
 
 USER appuser
 
