@@ -41,16 +41,13 @@ RUN python -m tripdata.prepare \
 
 # ============================================================ Étage 3 : runtime
 # Image finale : Python + venv + code + les données compressées de la variante.
+# Ordre important : tout ce qui est commun aux variantes d'abord (couches identiques,
+# partagées sur le registre), ce qui dépend de PAYMENT_TYPE tout à la fin.
 FROM python:3.15-slim AS runtime
 
-ARG PAYMENT_TYPE=carte
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    PAYMENT_TYPE=${PAYMENT_TYPE} \
     TRIPS_DATA=/app/data/trips.parquet
-
-LABEL org.opencontainers.image.title="tripdata-${PAYMENT_TYPE}" \
-      org.opencontainers.image.description="Tableau de bord taxis NYC, paiement : ${PAYMENT_TYPE}"
 
 # Utilisateur sans privilèges : l'app ne tourne pas en root
 RUN useradd --create-home --uid 10001 appuser
@@ -60,13 +57,19 @@ COPY --from=deps /opt/venv /opt/venv
 WORKDIR /app
 COPY app.py .
 COPY tripdata/ tripdata/
-COPY --from=data /out/trips.parquet data/trips.parquet
 
 USER appuser
-
 EXPOSE 8501
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"
 
 CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+
+# --- Partie propre à la variante ---
+COPY --from=data /out/trips.parquet data/trips.parquet
+
+ARG PAYMENT_TYPE=carte
+ENV PAYMENT_TYPE=${PAYMENT_TYPE}
+LABEL org.opencontainers.image.title="tripdata-${PAYMENT_TYPE}" \
+      org.opencontainers.image.description="Tableau de bord taxis NYC, paiement : ${PAYMENT_TYPE}"
