@@ -113,9 +113,9 @@ jobs:
       - name: Déployer la nouvelle image
         env:
           TAG: ${{ needs.build.outputs.tag }}
-        run: |
-          ssh -i ~/.ssh/id_deploy "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
-            "cd /opt/budgetly && IMAGE_TAG=$TAG docker compose pull && IMAGE_TAG=$TAG docker compose up -d --remove-orphans"
+        # La clé n'autorise qu'un seul programme sur le VPS (/usr/local/bin/budgetly-deploy) :
+        # on lui transmet uniquement le tag de l'image à déployer.
+        run: ssh -i ~/.ssh/id_deploy "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "$TAG"
 
       - name: Vérifier que l'app répond
         run: |
