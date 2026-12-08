@@ -1,8 +1,8 @@
 name: CI/CD
 
-# Flux : on travaille sur dev -> push = tests + build d'une image "dev"
+# Flux : on travaille sur dev -> push = tests + build (sur le VPS) + push de l'image "dev" sur Zot
 #        PR dev -> main : les tests doivent être verts pour pouvoir merger
-#        merge sur main -> tests + build de l'image de prod + déploiement
+#        merge sur main -> tests + build (sur le VPS) + push de l'image "latest" sur Zot
 on:
   push:
     branches: [dev, main]
@@ -53,19 +53,20 @@ jobs:
       #     SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
 
   # ----------------------------------------------------------------- 3. BUILD
+  # Build sur le VPS (runner auto-hébergé "contabo") puis push sur Zot.
+  # Ne tourne que sur un push (dev ou main), jamais sur une pull request.
   build:
     name: Build & push de l'image Docker
     needs: test
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest # passer à "self-hosted" une fois le runner installé sur le VPS
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
+    runs-on: [self-hosted, vps]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       # dev  -> budgetly:dev-<sha>  + budgetly:dev
       # main -> budgetly:sha-<sha>  + budgetly:latest
-      - id: meta
+      - name: Calculer les tags
+        id: meta
         run: |
           if [ "$GITHUB_REF_NAME" = "main" ]; then
             echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
@@ -75,53 +76,22 @@ jobs:
             echo "channel=dev" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Connexion au registre
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login "$REGISTRY" -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.REGISTRY_USERNAME }}
-          password: ${{ secrets.REGISTRY_PASSWORD }}
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.channel }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # ------------------------------------------------------------ 4. PRODUCTION
-  deploy:
-    name: Déploiement en production
-    needs: build
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment:
-      name: production
-      url: ${{ vars.PRODUCTION_URL }}
-    steps:
-      - name: Configurer SSH
+      - name: docker build
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
-          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          docker build \
+            -t "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.tag }}" \
+            -t "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.channel }}" .
 
-      - name: Déployer la nouvelle image
-        env:
-          TAG: ${{ needs.build.outputs.tag }}
-        # La clé n'autorise qu'un seul programme sur le VPS (/usr/local/bin/budgetly-deploy) :
-        # on lui transmet uniquement le tag de l'image à déployer.
-        run: ssh -i ~/.ssh/id_deploy "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "$TAG"
-
-      - name: Vérifier que l'app répond
+      - name: docker push
         run: |
-          for i in $(seq 1 20); do
-            curl -sf "${{ vars.PRODUCTION_URL }}/_stcore/health" && exit 0
-            sleep 3
-          done
-          echo "L'application ne répond pas après le déploiement" >&2
-          exit 1
+          docker push "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.tag }}"
+          docker push "$REGISTRY/$IMAGE_NAME:${{ steps.meta.outputs.channel }}"
+
+      - name: Nettoyage
+        if: always()
+        run: |
+          docker logout "$REGISTRY" || true
+          docker image prune -f --filter "until=168h" || true
